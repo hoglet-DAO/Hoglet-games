@@ -1,0 +1,33 @@
+[package]
+name = "wheel"
+version = "1.0.0"
+authors = []
+
+[addresses]
+HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
+roulette_addr = "0xa284e3783bdd375cb41088cf1a5abd5fd5dc897181e06ecf98e20ea780366882"
+
+[dev-addresses]
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/supra-framework"
+
+[dependencies.AptosTokenObjects]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/aptos-token-objects"
+
+[dependencies.AptosToken]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/aptos-token"
+
+[dependencies.SupraVrf]
+git = "https://github.com/hoglet-DAO/supra-ecosystem.git"
+subdir = "supra/dvrf/supra/testnet"
+rev = "main"
+
+[dependencies.dvrf_manager]
+local = "../dvrf_manager"

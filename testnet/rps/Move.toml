@@ -1,0 +1,23 @@
+[package]
+name = "rps"
+version = "1.0.0"
+authors = []
+
+[addresses]
+HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
+rps_addr = "0x0"
+
+[dev-addresses]
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/supra-framework"
+
+[dependencies.SupraVrf]
+git = "https://github.com/hoglet-DAO/supra-ecosystem.git"
+subdir = "supra/dvrf/supra/testnet"
+rev = "main"
+
+[dependencies.dvrf_manager]
+local = "../dvrf_manager"
