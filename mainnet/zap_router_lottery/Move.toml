@@ -1,0 +1,36 @@
+[package]
+name = "zap_router_lottery"
+version = "1.0.0"
+authors = []
+
+[addresses]
+HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
+zap_addr = "0x0"
+
+[dev-addresses]
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/supra-framework"
+
+[dependencies.dfmm_framework]
+git = "https://github.com/hoglet-DAO/POEL_contracts.git"
+rev = "main"
+subdir = "mainnet"
+
+[dependencies.dvrf_manager]
+git = "https://github.com/hoglet-DAO/Hoglet-games.git"
+rev = "main"
+subdir = "mainnet/no_loss_lottery"
+
+# Testnet buffer package.
+[dependencies.hoglet_buffer]
+git = "https://github.com/hoglet-DAO/Buffer_contracts.git"
+rev = "main"
+subdir = "mainnet"
+
+[dependencies.amm]
+git = "https://github.com/hoglet-DAO/amm_contracts.git"
+rev = "main"
+subdir = "mainnet"

@@ -1,0 +1,30 @@
+[package]
+name = "wheel"
+version = "1.0.0"
+authors = []
+
+[addresses]
+HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
+roulette_addr = "0x655287d17c978cba821bc8b48b578be97bbbfba2c0d590ed5b424969961d4a59"
+
+[dev-addresses]
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/supra-framework"
+
+[dependencies.AptosTokenObjects]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/aptos-token-objects"
+
+[dependencies.AptosToken]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/aptos-token"
+
+[dependencies.dvrf_manager]
+git = "https://github.com/hoglet-DAO/Hoglet-games.git"
+rev = "main"
+subdir = "mainnet/dvrf_manager"

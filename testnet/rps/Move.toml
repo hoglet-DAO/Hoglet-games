@@ -5,7 +5,7 @@ authors = []
 
 [addresses]
 HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
-rps_addr = "0x0"
+rps_addr = "0xea8266c506cb02ce604b391f966bd5fd46ae00f1f33adb0b2129cc202ba4c40c"
 
 [dev-addresses]
 
@@ -20,4 +20,6 @@ subdir = "supra/dvrf/supra/testnet"
 rev = "main"
 
 [dependencies.dvrf_manager]
-local = "../dvrf_manager"
+git = "https://github.com/hoglet-DAO/Hoglet-games.git"
+rev = "main"
+subdir = "testnet/dvrf_manager"

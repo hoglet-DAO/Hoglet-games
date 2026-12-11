@@ -122,7 +122,7 @@ module zap_addr::zap_router_lottery {
         let iasset_amount = fungible_asset::amount(&iasset_fa);
         assert!(iasset_amount >= min_iasset_out, error::invalid_state(E_INSUFFICIENT_OUTPUT));
 
-        no_loss_lottery::deposit_fa_for(user, iasset_fa);
+        no_loss_lottery::deposit_fa_for(account, iasset_fa);
 
         event::emit(ZapDeposited {
             user,
@@ -175,7 +175,7 @@ module zap_addr::zap_router_lottery {
     //                                      VIEWS
     // ==================================================================================
 
-    /// Whitelist this address in `hoglet_buffer::manager::add_to_whitelist` after deploy.
+    // Whitelist this address in `hoglet_buffer::manager::add_to_whitelist` after deploy.
     #[view]
     public fun get_router_address(): address acquires RouterState {
         borrow_global<RouterState>(@zap_addr).router_address

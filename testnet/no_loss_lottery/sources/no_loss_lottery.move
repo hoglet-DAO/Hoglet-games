@@ -50,15 +50,27 @@ module no_loss_lottery::no_loss_lottery {
     const E_DEPOSIT_TOO_SMALL: u64 = 22;
     const E_PENDING_ACTIVATION_REMAINING: u64 = 23;
     const E_FENWICK_FULL: u64 = 24;
+    /// `cancel_stalled_draw` called before VRF_TIMEOUT_SEC elapsed.
+    const E_VRF_NOT_STALLED: u64 = 25;
+    /// `set_draw_interval` outside [MIN_DRAW_INTERVAL_SEC, MAX_DRAW_INTERVAL_SEC].
+    const E_INVALID_DRAW_INTERVAL: u64 = 26;
 
     const SEED: vector<u8> = b"NO_LOSS_LOTTERY_V2";
 
     const ASSET_DECIMALS: u64 = 8;   // iAssets are normalized to 8 decimals
     const TICKET_DECIMALS: u64 = 6;  // 1 ticket = 1 micro-USD of deposited value
-    const MIN_TICKETS_PER_DEPOSIT: u128 = 1_000_000; // $1.00 USD minimum deposit value
+    /// New-participant minimum: $0.001 = 1,000 tickets. Top-ups remain unrestricted.
+    const MIN_TICKETS_PER_DEPOSIT: u128 = 1_000;
 
     const DEFAULT_DRAW_INTERVAL_SEC: u64 = 604800; // 7 days between prize draws
+    const MIN_DRAW_INTERVAL_SEC: u64 = 3_600;      // 1 hour
+    const MAX_DRAW_INTERVAL_SEC: u64 = 2_592_000;  // 30 days
+    /// A dVRF callback should land in seconds. If it never does, anyone can cancel
+    /// the request after this window and the round becomes drawable again.
+    const VRF_TIMEOUT_SEC: u64 = 3_600;            // 1 hour
     const MAX_DRAW_ACTIVATION_BATCH: u64 = 200;
+    /// Bounded on-chain winners history for the UI feed (no indexer needed).
+    const MAX_RECENT_WINNERS: u64 = 50;             // ~1 year of weekly draws
 
     /// Fixed Fenwick bound. Every add/sub/query must use the same size: with a growing
     /// size, nodes above the current count never receive the earlier tickets and the
@@ -94,11 +106,34 @@ module no_loss_lottery::no_loss_lottery {
         in_pending_queue: bool,
     }
 
+    /// One queued user plus the epoch of the pending bucket it represents.
+    /// Entries are appended in non-decreasing epoch order, so activation can stop
+    /// at the first non-matured entry instead of scanning the whole queue.
+    struct PendingEntry has copy, drop, store {
+        user: address,
+        epoch: u64,
+    }
+
     /// Asset price read from the authoritative PoEL registry (never from a local lottery map).
     struct PriceInfo has copy, drop {
         value: u128,
         decimals: u16,
         timestamp_ms: u64,
+    }
+
+    /// One settled draw, kept on-chain so the frontend can show recent winners
+    /// without an events indexer (Supra's RPC has no events endpoint).
+    struct WinnerRecord has copy, drop, store {
+        epoch: u64,
+        winner: address,
+        prize: u64,
+        timestamp: u64,
+    }
+
+    /// Bounded ring buffer stored in the vault resource account.
+    /// Lives outside GlobalState so this is a purely additive upgrade.
+    struct WinnersHistory has key {
+        records: vector<WinnerRecord>,
     }
 
     struct GlobalState has key {
@@ -134,12 +169,16 @@ module no_loss_lottery::no_loss_lottery {
         user_to_id: SmartTable<address, u64>,
         id_to_user: SmartTable<u64, address>,
         fenwick_tree: SmartTable<u64, u128>,
-        pending_activation_queue: vector<address>,
+        /// Recycled ids, reused by the next new participant (see release_participant_id).
+        free_ids: vector<u64>,
+        /// Cursor queue of pending activations: head is the next index to inspect.
+        pending_queue: SmartTable<u64, PendingEntry>,
+        queue_head: u64,
+        queue_tail: u64,
 
-        /// Assets the vault has touched at least once. harvest() iterates only over these:
+        /// Assets the vault has touched at least once. The draw pipeline iterates only over these:
         /// PoEL aborts if the vault has no internal entry for an asset.
         vault_assets: SmartTable<Object<Metadata>, bool>,
-        total_deposited_per_asset: SmartTable<Object<Metadata>, u64>,
     }
 
     // ==================================================================================
@@ -165,12 +204,33 @@ module no_loss_lottery::no_loss_lottery {
     #[event]
     struct HarvestClaimed has copy, drop, store {
         epoch: u64,
+        withdrawn: u64,
+        claimed: u64,
     }
 
     #[event]
     struct DrawRequested has copy, drop, store {
         epoch: u64,
         prize_pool: u64,
+    }
+
+    #[event]
+    struct DrawRequestCancelled has copy, drop, store {
+        epoch: u64,
+        by_admin: bool,
+    }
+
+    #[event]
+    struct DrawSkipped has copy, drop, store {
+        epoch: u64,
+        /// 1 = no matured prize in the vault.
+        reason: u8,
+    }
+
+    #[event]
+    struct PrizeSponsored has copy, drop, store {
+        funder: address,
+        amount: u64,
     }
 
     #[event]
@@ -202,6 +262,17 @@ module no_loss_lottery::no_loss_lottery {
     struct AdminTransferred has copy, drop, store {
         old_admin: address,
         new_admin: address,
+    }
+
+    #[event]
+    struct FlashLoansToggled has copy, drop, store {
+        enabled: bool,
+    }
+
+    #[event]
+    struct DrawIntervalUpdated has copy, drop, store {
+        old_interval_sec: u64,
+        new_interval_sec: u64,
     }
 
     // ==================================================================================
@@ -241,9 +312,11 @@ module no_loss_lottery::no_loss_lottery {
             user_to_id: smart_table::new(),
             id_to_user: smart_table::new(),
             fenwick_tree: smart_table::new(),
-            pending_activation_queue: vector::empty(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
             vault_assets: smart_table::new(),
-            total_deposited_per_asset: smart_table::new(),
         });
     }
 
@@ -285,6 +358,7 @@ module no_loss_lottery::no_loss_lottery {
         let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
         assert_admin(state, admin);
         state.flash_loans_enabled = enabled;
+        event::emit(FlashLoansToggled { enabled });
     }
 
     /// Cancels the active VRF request by invalidating its nonce so an in-flight callback
@@ -292,14 +366,74 @@ module no_loss_lottery::no_loss_lottery {
     public entry fun reset_randomness(admin: &signer) acquires GlobalState {
         let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
         assert_admin(state, admin);
+        if (cancel_pending_request(state)) {
+            event::emit(DrawRequestCancelled {
+                epoch: state.current_epoch,
+                by_admin: true,
+            });
+        };
+    }
+
+    /// Permissionless rescue for a dVRF callback that never landed: after VRF_TIMEOUT_SEC
+    /// anyone can invalidate the request. Tickets and the prize pool are untouched, and the
+    /// round becomes immediately eligible again (a lost callback must not consume a week).
+    public entry fun cancel_stalled_draw() acquires GlobalState {
+        let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
+        assert!(state.awaiting_randomness, error::invalid_state(EVRF_NOT_EXPECTED));
+        assert!(
+            timestamp::now_seconds() >= state.last_draw_ts + VRF_TIMEOUT_SEC,
+            error::invalid_state(E_VRF_NOT_STALLED)
+        );
+        let _ = cancel_pending_request(state);
+        event::emit(DrawRequestCancelled {
+            epoch: state.current_epoch,
+            by_admin: false,
+        });
+    }
+
+    /// Clears the pending VRF request and rewinds the cadence so the round can be requested
+    /// again right away. Returns true only if there was an active request to cancel.
+    fun cancel_pending_request(state: &mut GlobalState): bool {
+        if (!state.awaiting_randomness) return false;
+
         state.awaiting_randomness = false;
         state.pending_vrf_nonce = 0;
+
+        let now = timestamp::now_seconds();
+        state.last_draw_ts = if (now > state.min_draw_interval_sec) {
+            now - state.min_draw_interval_sec
+        } else {
+            0
+        };
+        true
     }
 
     public entry fun set_draw_interval(admin: &signer, interval_sec: u64) acquires GlobalState {
         let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
         assert_admin(state, admin);
+        assert!(
+            interval_sec >= MIN_DRAW_INTERVAL_SEC && interval_sec <= MAX_DRAW_INTERVAL_SEC,
+            error::invalid_argument(E_INVALID_DRAW_INTERVAL)
+        );
+        let old_interval_sec = state.min_draw_interval_sec;
         state.min_draw_interval_sec = interval_sec;
+        event::emit(DrawIntervalUpdated {
+            old_interval_sec,
+            new_interval_sec: interval_sec,
+        });
+    }
+
+    /// Permissionless prize sponsorship: moves native SUPRA into the vault's CoinStore and
+    /// counts it as prize money. Never touches user principal (which stays in iAssets).
+    public entry fun sponsor_prize_pool(funder: &signer, amount: u64) acquires GlobalState {
+        assert!(amount > 0, error::invalid_argument(EZERO_AMOUNT));
+        let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
+        coin::transfer<SupraCoin>(funder, state.vault_address, amount);
+        state.prize_pool = state.prize_pool + amount;
+        event::emit<PrizeSponsored>(PrizeSponsored {
+            funder: signer::address_of(funder),
+            amount,
+        });
     }
 
     // ==================================================================================
@@ -401,17 +535,35 @@ module no_loss_lottery::no_loss_lottery {
     //                         FENWICK TREE HELPERS (O(log N))
     // ==================================================================================
 
+    /// Returns the user's Fenwick id, reusing a freed one when available.
+    /// Ids are assigned on first activation (or settlement), not on deposit.
     fun ensure_participant_id(state: &mut GlobalState, user: address): u64 {
         if (smart_table::contains(&state.user_to_id, user)) {
             *smart_table::borrow(&state.user_to_id, user)
         } else {
-            state.next_participant_id = state.next_participant_id + 1;
-            let id = state.next_participant_id;
-            assert!(id <= FENWICK_SIZE, error::internal(E_FENWICK_FULL));
+            let id = if (vector::length(&state.free_ids) > 0) {
+                vector::pop_back(&mut state.free_ids)
+            } else {
+                let next = state.next_participant_id + 1;
+                assert!(next <= FENWICK_SIZE, error::internal(E_FENWICK_FULL));
+                state.next_participant_id = next;
+                next
+            };
             smart_table::add(&mut state.user_to_id, user, id);
             smart_table::add(&mut state.id_to_user, id, user);
             id
         }
+    }
+
+    /// Frees the user's Fenwick id for reuse. Only call when the user has no tickets left
+    /// (the tree node has already been subtracted to zero).
+    fun release_participant_id(state: &mut GlobalState, user: address) {
+        if (smart_table::contains(&state.user_to_id, user)) {
+            let id = *smart_table::borrow(&state.user_to_id, user);
+            smart_table::remove(&mut state.user_to_id, user);
+            smart_table::remove(&mut state.id_to_user, id);
+            vector::push_back(&mut state.free_ids, id);
+        };
     }
 
     fun fenwick_add(tree: &mut SmartTable<u64, u128>, size: u64, idx: u64, delta: u128) {
@@ -480,12 +632,13 @@ module no_loss_lottery::no_loss_lottery {
         {
             let ut = smart_table::borrow_mut(&mut state.user_tickets, user);
             if (ut.pending_tickets > 0 && current_epoch > ut.pending_epoch) {
-                if (ut.in_pending_queue) {
-                    to_add = ut.pending_tickets;
-                    ut.in_pending_queue = false;
-                };
+                to_add = ut.pending_tickets;
                 ut.active_tickets = ut.active_tickets + ut.pending_tickets;
                 ut.pending_tickets = 0;
+            };
+            if (ut.pending_tickets == 0) {
+                // An empty pending bucket cannot have a live queue entry.
+                ut.in_pending_queue = false;
             };
             ut.pending_epoch = current_epoch;
         };
@@ -495,56 +648,65 @@ module no_loss_lottery::no_loss_lottery {
         };
     }
 
-    /// Activates up to `max_count` matured users and drops stale entries. Same transition
-    /// as `settle_user_and_sync_tree` for one user; keep both in sync. Scans the whole
-    /// queue (append order does not match epoch order) and returns how many matured entries
-    /// are still queued: 0 means the Fenwick tree is fully synced with the global counters.
+    /// Activates up to `max_count` entries (stale drops + matured activations) and stops at
+    /// the first live non-matured entry. Same transition as `settle_user_and_sync_tree`;
+    /// keep both in sync.
+    ///
+    /// Cursor queue: entries are appended with the epoch of their pending bucket, so they
+    /// are in non-decreasing epoch order. The step cap bounds both stale cleanup and
+    /// activations, so a hostile queue can never make one call run out of gas.
+    /// Returns 1 if work remains (stale or matured), else 0.
     fun activate_pending_batch_internal(state: &mut GlobalState, max_count: u64): u64 {
         let current_epoch = state.current_epoch;
-        let items = state.pending_activation_queue;
-        let keep = vector::empty<address>();
-        let processed: u64 = 0;
-        let matured_left: u64 = 0;
-        let i = 0;
-        let len = vector::length(&items);
+        let steps: u64 = 0;
 
-        while (i < len) {
-            let user = *vector::borrow(&items, i);
-            i = i + 1;
+        while (state.queue_head < state.queue_tail) {
+            let idx = state.queue_head + 1;
+            let entry = *smart_table::borrow(&state.pending_queue, idx);
 
-            if (smart_table::contains(&state.user_tickets, user)) {
-                let (queued, matured, activated, to_add) = {
-                    let ut = smart_table::borrow_mut(&mut state.user_tickets, user);
-                    let q = ut.in_pending_queue;
-                    let m = q && current_epoch > ut.pending_epoch;
-                    let act = m && processed < max_count;
-                    let add: u128 = ut.pending_tickets;
-                    if (act) {
-                        ut.active_tickets = ut.active_tickets + add;
-                        ut.pending_tickets = 0;
-                        ut.pending_epoch = current_epoch;
-                        ut.in_pending_queue = false;
-                    };
-                    (q, m, act, add)
-                };
-
-                if (activated) {
-                    if (to_add > 0) {
-                        let id = ensure_participant_id(state, user);
-                        fenwick_add(&mut state.fenwick_tree, FENWICK_SIZE, id, to_add);
-                    };
-                    processed = processed + 1;
-                } else if (matured) {
-                    matured_left = matured_left + 1;
-                    vector::push_back(&mut keep, user);
-                } else if (queued) {
-                    vector::push_back(&mut keep, user);
-                };
+            let live = false;
+            if (smart_table::contains(&state.user_tickets, entry.user)) {
+                let ut = smart_table::borrow(&state.user_tickets, entry.user);
+                live = ut.in_pending_queue && ut.pending_epoch == entry.epoch;
             };
+
+            // Live and not matured: entries behind have epoch >= this one, so none matured.
+            if (live && current_epoch <= entry.epoch) return 0;
+
+            // Cap stale cleanup AND activations: no unbounded loop on a hostile queue.
+            if (steps >= max_count) return 1;
+            steps = steps + 1;
+
+            if (!live) {
+                smart_table::remove(&mut state.pending_queue, idx);
+                state.queue_head = state.queue_head + 1;
+                continue
+            };
+
+            let to_add = {
+                let ut = smart_table::borrow_mut(&mut state.user_tickets, entry.user);
+                let add = ut.pending_tickets;
+                ut.active_tickets = ut.active_tickets + add;
+                ut.pending_tickets = 0;
+                ut.pending_epoch = current_epoch;
+                ut.in_pending_queue = false;
+                add
+            };
+            if (to_add > 0) {
+                let id = ensure_participant_id(state, entry.user);
+                fenwick_add(&mut state.fenwick_tree, FENWICK_SIZE, id, to_add);
+            };
+
+            smart_table::remove(&mut state.pending_queue, idx);
+            state.queue_head = state.queue_head + 1;
         };
 
-        state.pending_activation_queue = keep;
-        matured_left
+        // Keep the u64 cursors small once the queue is empty.
+        if (state.queue_head == state.queue_tail) {
+            state.queue_head = 0;
+            state.queue_tail = 0;
+        };
+        0
     }
 
     fun get_settled_tickets(current_epoch: u64, ut: &UserTicketState): (u128, u128) {
@@ -617,6 +779,27 @@ module no_loss_lottery::no_loss_lottery {
         payout
     }
 
+    /// Appends a settled draw to the ring buffer in the vault account.
+    /// Self-initializes on the first winner; the history lives outside GlobalState,
+    /// so adding it is a purely additive upgrade.
+    fun record_winner(state: &GlobalState, winner: address, prize: u64) acquires WinnersHistory {
+        let vault_address = state.vault_address;
+        if (!exists<WinnersHistory>(vault_address)) {
+            let vault_signer = account::create_signer_with_capability(&state.treasury_cap);
+            move_to(&vault_signer, WinnersHistory { records: vector::empty() });
+        };
+        let history = borrow_global_mut<WinnersHistory>(vault_address);
+        if (vector::length(&history.records) >= MAX_RECENT_WINNERS) {
+            vector::remove(&mut history.records, 0);
+        };
+        vector::push_back(&mut history.records, WinnerRecord {
+            epoch: state.current_epoch,
+            winner,
+            prize,
+            timestamp: timestamp::now_seconds(),
+        });
+    }
+
     /// Deposit accounting: positions, total principal, vault assets, pending tickets, and event.
     /// Based on the ACTUAL received amount (balance delta), not the input parameter:
     /// remains valid even if the buffer exchange returns a different nominal amount.
@@ -628,8 +811,12 @@ module no_loss_lottery::no_loss_lottery {
         tickets: u128
     ) {
         assert!(received > 0, error::invalid_argument(EZERO_AMOUNT));
-
-        assert!(tickets >= MIN_TICKETS_PER_DEPOSIT, error::invalid_argument(E_DEPOSIT_TOO_SMALL));
+        // Tickets are micro-USD. New participants need $0.001; top-ups any non-zero.
+        assert!(tickets > 0, error::invalid_argument(E_DEPOSIT_TOO_SMALL));
+        let is_new_participant = !smart_table::contains(&state.user_positions, user);
+        if (is_new_participant) {
+            assert!(tickets >= MIN_TICKETS_PER_DEPOSIT, error::invalid_argument(E_DEPOSIT_TOO_SMALL));
+        };
 
         if (!smart_table::contains(&state.user_positions, user)) {
             smart_table::add(&mut state.user_positions, user, UserPosition {
@@ -639,17 +826,19 @@ module no_loss_lottery::no_loss_lottery {
         let pos = smart_table::borrow_mut(&mut state.user_positions, user);
         position_upsert(pos, asset, received, tickets);
 
-        // Track total principal deposited for this asset
-        let cur_dep = *smart_table::borrow_with_default(&state.total_deposited_per_asset, asset, &0);
-        smart_table::upsert(&mut state.total_deposited_per_asset, asset, cur_dep + received);
-
-        // Track asset so harvest() can iterate over it (PoEL aborts if vault has no internal entry).
+        // Track asset so the draw pipeline can iterate over it (PoEL aborts if the vault has no entry).
         if (!smart_table::contains(&state.vault_assets, asset)) {
             smart_table::add(&mut state.vault_assets, asset, true);
         };
 
-        // Ensure participant has a Fenwick ID and settle any matured tickets
-        ensure_participant_id(state, user);
+        // Fenwick IDs are assigned on activation, not on deposit: dust that never
+        // activates must not consume an id. Reject only when no id can ever be assigned.
+        if (!smart_table::contains(&state.user_to_id, user)) {
+            assert!(
+                state.next_participant_id < FENWICK_SIZE || vector::length(&state.free_ids) > 0,
+                error::internal(E_FENWICK_FULL)
+            );
+        };
         let current_epoch = state.current_epoch;
         if (!smart_table::contains(&state.user_tickets, user)) {
             smart_table::add(&mut state.user_tickets, user, UserTicketState {
@@ -661,11 +850,23 @@ module no_loss_lottery::no_loss_lottery {
         };
         settle_user_and_sync_tree(state, user);
 
-        let user_tickets = smart_table::borrow_mut(&mut state.user_tickets, user);
-        user_tickets.pending_tickets = user_tickets.pending_tickets + tickets;
-        if (!user_tickets.in_pending_queue) {
-            user_tickets.in_pending_queue = true;
-            vector::push_back(&mut state.pending_activation_queue, user);
+        let needs_queue = {
+            let user_tickets = smart_table::borrow_mut(&mut state.user_tickets, user);
+            user_tickets.pending_tickets = user_tickets.pending_tickets + tickets;
+            if (!user_tickets.in_pending_queue) {
+                user_tickets.in_pending_queue = true;
+                true
+            } else {
+                false
+            }
+        };
+        if (needs_queue) {
+            let idx = state.queue_tail + 1;
+            state.queue_tail = idx;
+            smart_table::add(&mut state.pending_queue, idx, PendingEntry {
+                user,
+                epoch: current_epoch,
+            });
         };
         state.total_tickets_pending = state.total_tickets_pending + tickets;
 
@@ -685,12 +886,13 @@ module no_loss_lottery::no_loss_lottery {
     public entry fun deposit_iasset(account: &signer, iasset_metadata: Object<Metadata>, amount: u64) acquires GlobalState {
         assert!(amount > 0, error::invalid_argument(EZERO_AMOUNT));
         let fa = primary_fungible_store::withdraw(account, iasset_metadata, amount);
-        deposit_fa_for(signer::address_of(account), fa);
+        deposit_fa_for(account, fa);
     }
 
-    /// Deposits an iAsset FungibleAsset on behalf of `beneficiary`.
-    /// Allows external routers (e.g., ZAP/Swap routers) to compose into the lottery.
-    public fun deposit_fa_for(beneficiary: address, iasset_fa: FungibleAsset) acquires GlobalState {
+    /// Deposits an iAsset FungibleAsset from the signer. The signer is the beneficiary;
+    /// routers (ZAP) must pass the user's signer, so nobody can deposit for a dead address.
+    public fun deposit_fa_for(account: &signer, iasset_fa: FungibleAsset) acquires GlobalState {
+        let beneficiary = signer::address_of(account);
         let iasset_metadata = fungible_asset::metadata_from_asset(&iasset_fa);
         let amount = fungible_asset::amount(&iasset_fa);
         assert!(amount > 0, error::invalid_argument(EZERO_AMOUNT));
@@ -731,12 +933,6 @@ module no_loss_lottery::no_loss_lottery {
             position_reduce(pos, iasset_metadata, amount)
         };
 
-        // Reduce total deposited principal tracking
-        let cur_dep = *smart_table::borrow_with_default(&state.total_deposited_per_asset, iasset_metadata, &0);
-        if (cur_dep >= amount) {
-            smart_table::upsert(&mut state.total_deposited_per_asset, iasset_metadata, cur_dep - amount);
-        };
-
         // Ticket removal with lazy settlement + Fenwick tree sync
         assert!(smart_table::contains(&state.user_tickets, user), error::invalid_argument(EINSUFFICIENT_POSITION));
         settle_user_and_sync_tree(state, user);
@@ -749,6 +945,10 @@ module no_loss_lottery::no_loss_lottery {
 
             ut.active_tickets = ut.active_tickets - ra;
             ut.pending_tickets = ut.pending_tickets - rp;
+            if (ut.pending_tickets == 0) {
+                // No pending left: any existing queue entry is now stale.
+                ut.in_pending_queue = false;
+            };
             (ra, rp, ut.active_tickets == 0 && ut.pending_tickets == 0)
         };
 
@@ -769,6 +969,7 @@ module no_loss_lottery::no_loss_lottery {
         };
         if (is_empty && no_tickets) {
             smart_table::remove(&mut state.user_tickets, user);
+            release_participant_id(state, user);
         };
 
         let lottery_signer = account::create_signer_with_capability(&state.treasury_cap);
@@ -803,29 +1004,50 @@ module no_loss_lottery::no_loss_lottery {
     }
 
     // ==================================================================================
-    //                     HARVEST, DRAW & VRF (PERMISSIONLESS KEEPERS)
+    //                         DRAW & VRF (PERMISSIONLESS KEEPER)
     // ==================================================================================
 
-    /// harvest(): OPTIONAL. Checkpoints rewards per asset and claims if claimable.
-    /// Not required for draw() to work (draw() runs its own checkpoint+claim+withdraw).
-    /// Useful only to claim early so rewards mature before the next draw.
-    /// PoEL aborts if allocated_rewards == 0, so we check before calling claim_rewards.
-    public entry fun harvest() acquires GlobalState {
-        let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
-        assert!(!state.awaiting_randomness, error::invalid_argument(EVRF_NOT_EXPECTED));
-
-        let vault_address = state.vault_address;
+    /// Advances the vault's PoEL reward pipeline and returns the SUPRA withdrawn.
+    ///
+    /// Order matters: `claim_rewards` stamps `reward_allocation_epoch = current_epoch`,
+    /// and `withdraw_rewards` requires `allocation_epoch < recent_cycle_update_epoch`.
+    /// Claiming before withdrawing therefore re-locks the whole balance for another cycle.
+    /// We also skip new claims while a previously claimed balance is still maturing, so
+    /// the draw never postpones its release.
+    fun harvest_vault_rewards(state: &mut GlobalState): u64 {
         let lottery_signer = account::create_signer_with_capability(&state.treasury_cap);
-
         checkpoint_vault_rewards(&lottery_signer, &state.vault_assets);
 
-        let rewards = iAsset::get_user_rewards(vault_address);
-        let (allocated, _withdrawable, _epoch, _ts, _withdrawn) = iAsset::deconstruct_user_rewards(&rewards);
+        let rewards = iAsset::get_user_rewards(state.vault_address);
+        let (allocated, withdrawable, _epoch, _ts, _withdrawn) =
+            iAsset::deconstruct_user_rewards(&rewards);
+
+        let withdrawn = 0;
+        let claimed = 0;
+
+        if (withdrawable > 0) {
+            // Still inside the lockup cycle: leave it alone (claiming now would reset the clock).
+            if (!iAsset::is_reward_withdrawable(state.vault_address)) return 0;
+            withdrawn = withdrawable;
+            poel::withdraw_rewards(&lottery_signer);
+        };
+
+        // Only claim once the matured balance is out: claiming resets the allocation epoch.
         if (allocated > 0) {
             poel::claim_rewards(&lottery_signer);
+            claimed = allocated;
             state.last_harvest_claim_epoch = framework_epoch();
-            event::emit<HarvestClaimed>(HarvestClaimed { epoch: state.last_harvest_claim_epoch });
         };
+
+        if (withdrawn > 0 || claimed > 0) {
+            event::emit<HarvestClaimed>(HarvestClaimed {
+                epoch: state.last_harvest_claim_epoch,
+                withdrawn,
+                claimed,
+            });
+        };
+
+        withdrawn
     }
 
     /// Checkpoints the vault's PoEL reward index for each asset touched by the vault.
@@ -841,8 +1063,8 @@ module no_loss_lottery::no_loss_lottery {
     }
 
     /// draw(): COMPLETES THE FULL CYCLE in a single keeper call.
-    /// Sequence: checkpoint -> claim -> withdraw -> VRF request.
-    /// Never aborts due to zero rewards (a draw without rewards simply rolls the round).
+    /// Sequence: activate tickets -> withdraw matured yield -> claim new yield -> VRF request.
+    /// If no matured prize is available, the round rolls over without a zero-prize winner.
     public entry fun draw() acquires GlobalState {
         let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
         assert!(!state.awaiting_randomness, error::invalid_argument(EVRF_NOT_EXPECTED));
@@ -859,33 +1081,24 @@ module no_loss_lottery::no_loss_lottery {
         let remaining_matured = activate_pending_batch_internal(state, MAX_DRAW_ACTIVATION_BATCH);
         assert!(remaining_matured == 0, error::invalid_state(E_PENDING_ACTIVATION_REMAINING));
 
-        let vault_address = state.vault_address;
-        let lottery_signer = account::create_signer_with_capability(&state.treasury_cap);
-
-        // (a) Checkpoint reward index per asset so draw() is self-sufficient.
-        checkpoint_vault_rewards(&lottery_signer, &state.vault_assets);
-
-        // (b) Claim if allocated > 0 (PoEL aborts with ENO_ALLOCATED_REWARDS if 0).
-        let rewards = iAsset::get_user_rewards(vault_address);
-        let (allocated, _w1, _e1, _ts1, _wd1) = iAsset::deconstruct_user_rewards(&rewards);
-        if (allocated > 0) {
-            poel::claim_rewards(&lottery_signer);
-            state.last_harvest_claim_epoch = framework_epoch();
-            event::emit<HarvestClaimed>(HarvestClaimed { epoch: state.last_harvest_claim_epoch });
-        };
-
-        // (c) Withdraw matured rewards (requires withdrawable > 0 and lockup cycle elapsed).
-        let rewards2 = iAsset::get_user_rewards(vault_address);
-        let (_a2, withdrawable, _e2, _ts2, _wd2) = iAsset::deconstruct_user_rewards(&rewards2);
-        if (withdrawable > 0 && iAsset::is_reward_withdrawable(vault_address)) {
-            poel::withdraw_rewards(&lottery_signer);
-            state.prize_pool = state.prize_pool + withdrawable;
-        };
+        // Withdraw what already matured, then claim the new yield for the next cycle.
+        let withdrawn = harvest_vault_rewards(state);
+        state.prize_pool = state.prize_pool + withdrawn;
 
         state.last_draw_ts = timestamp::now_seconds();
 
         // First epoch (only pending tickets): roll over to activate tickets for the next round.
         if (state.total_tickets_active == 0) {
+            rollover_round(state);
+            return
+        };
+
+        // No matured prize: advance the round without crowning a zero-prize winner.
+        if (state.prize_pool == 0) {
+            event::emit<DrawSkipped>(DrawSkipped {
+                epoch: state.current_epoch,
+                reason: 1,
+            });
             rollover_round(state);
             return
         };
@@ -911,7 +1124,7 @@ module no_loss_lottery::no_loss_lottery {
         caller_address: address,
         rng_count: u8,
         client_seed: u64
-    ) acquires GlobalState {
+    ) acquires GlobalState, WinnersHistory {
         let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
 
         // Ignore anything that is not the active pending request.
@@ -939,6 +1152,7 @@ module no_loss_lottery::no_loss_lottery {
                 winner_start,
                 winner_tickets,
             });
+            record_winner(state, winner, prize);
         };
 
         rollover_round(state);
@@ -994,13 +1208,13 @@ module no_loss_lottery::no_loss_lottery {
         (assets, amounts, tickets)
     }
 
-    /// Vault assets registered in PoEL (source of truth for the UI).
+    // Vault assets registered in PoEL (source of truth for the UI).
     #[view]
     public fun get_supported_assets(): vector<Object<Metadata>> {
         iAsset::get_assets()
     }
 
-    /// Assets with their current PoEL price (scaled price + decimals).
+    // Assets with their current PoEL price (scaled price + decimals).
     #[view]
     public fun get_all_supported_assets_with_prices(): (vector<Object<Metadata>>, vector<u128>, vector<u16>, vector<string::String>) {
         let assets = iAsset::get_assets();
@@ -1033,20 +1247,43 @@ module no_loss_lottery::no_loss_lottery {
         (state.last_draw_ts, state.min_draw_interval_sec, state.last_draw_ts + state.min_draw_interval_sec)
     }
 
+    /// Seconds until the already-claimed yield becomes withdrawable (0 if nothing is pending).
+    /// Mirrors the PoEL lockup cycle so the UI can show "yield matures in ...".
     #[view]
-    public fun can_harvest(): bool acquires GlobalState {
+    public fun get_rewards_maturity_seconds(): u64 acquires GlobalState {
         let state = borrow_global<GlobalState>(@no_loss_lottery);
-        if (state.awaiting_randomness) return false;
         let rewards = iAsset::get_user_rewards(state.vault_address);
-        let (allocated, _withdrawable, _epoch, _ts, _withdrawn) = iAsset::deconstruct_user_rewards(&rewards);
-        allocated > 0
+        let (_allocated, withdrawable, epoch, _ts, _withdrawn) =
+            iAsset::deconstruct_user_rewards(&rewards);
+        if (withdrawable == 0 || epoch == 0) return 0;
+        // Already matured: no timer needed (and this avoids the early-epoch EINVALID_EPOCH).
+        if (iAsset::is_reward_withdrawable(state.vault_address)) return 0;
+        iAsset::get_withdraw_timer_for_user(state.vault_address)
+    }
+
+    /// (entries left in the cursor queue, whether the head has work: stale or matured)
+    #[view]
+    public fun get_pending_queue_status(): (u64, bool) acquires GlobalState {
+        let state = borrow_global<GlobalState>(@no_loss_lottery);
+        let size = state.queue_tail - state.queue_head;
+        let head_ready = false;
+        if (state.queue_head < state.queue_tail) {
+            let entry = *smart_table::borrow(&state.pending_queue, state.queue_head + 1);
+            let live = false;
+            if (smart_table::contains(&state.user_tickets, entry.user)) {
+                let ut = smart_table::borrow(&state.user_tickets, entry.user);
+                live = ut.in_pending_queue && ut.pending_epoch == entry.epoch;
+            };
+            head_ready = !live || state.current_epoch > entry.epoch;
+        };
+        (size, head_ready)
     }
 
     #[view]
     public fun can_draw(): bool acquires GlobalState {
         let state = borrow_global<GlobalState>(@no_loss_lottery);
-        // draw() performs its own harvest without aborting on zero rewards,
-        // and rolls over pending tickets in Epoch 1 if total_tickets_active == 0.
+        // draw() runs its own PoEL pipeline and rolls over pending tickets when there are
+        // no active tickets yet.
         !state.awaiting_randomness
             && timestamp::now_seconds() >= state.last_draw_ts + state.min_draw_interval_sec
             && (state.total_tickets_active > 0 || state.total_tickets_pending > 0)
@@ -1091,11 +1328,42 @@ module no_loss_lottery::no_loss_lottery {
         (assets, balances, symbols)
     }
 
-    /// Number of registered participants in the Fenwick Tree.
+    // Participants with an id currently assigned (high-water minus recycled ids).
     #[view]
     public fun get_participant_count(): u64 acquires GlobalState {
         let state = borrow_global<GlobalState>(@no_loss_lottery);
-        state.next_participant_id
+        state.next_participant_id - vector::length(&state.free_ids)
+    }
+
+    /// Recent settled draws, newest first, from the bounded on-chain history.
+    /// Returns (epochs, winners, prizes, timestamps).
+    #[view]
+    public fun get_recent_winners(limit: u64): (vector<u64>, vector<address>, vector<u64>, vector<u64>)
+    acquires GlobalState, WinnersHistory {
+        let state = borrow_global<GlobalState>(@no_loss_lottery);
+        let epochs = vector::empty<u64>();
+        let winners = vector::empty<address>();
+        let prizes = vector::empty<u64>();
+        let timestamps = vector::empty<u64>();
+
+        let vault_address = state.vault_address;
+        if (!exists<WinnersHistory>(vault_address)) {
+            return (epochs, winners, prizes, timestamps)
+        };
+
+        let history = borrow_global<WinnersHistory>(vault_address);
+        let len = vector::length(&history.records);
+        let take = if (limit < len) limit else len;
+        let i = 0;
+        while (i < take) {
+            let record = vector::borrow(&history.records, len - 1 - i);
+            vector::push_back(&mut epochs, record.epoch);
+            vector::push_back(&mut winners, record.winner);
+            vector::push_back(&mut prizes, record.prize);
+            vector::push_back(&mut timestamps, record.timestamp);
+            i = i + 1;
+        };
+        (epochs, winners, prizes, timestamps)
     }
 
     #[view]
@@ -1103,7 +1371,7 @@ module no_loss_lottery::no_loss_lottery {
         borrow_global<GlobalState>(@no_loss_lottery).awaiting_randomness
     }
 
-    /// Vault SUPRA balance split: prize_pool (rewards) vs fee surplus.
+    // Vault SUPRA balance split: prize_pool (rewards) vs fee surplus.
     #[view]
     public fun get_prize_accounting(): (u64, u64) acquires GlobalState {
         let state = borrow_global<GlobalState>(@no_loss_lottery);
@@ -1195,9 +1463,11 @@ module no_loss_lottery::no_loss_lottery {
             user_to_id: smart_table::new(),
             id_to_user: smart_table::new(),
             fenwick_tree: smart_table::new(),
-            pending_activation_queue: vector::empty(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
             vault_assets: smart_table::new(),
-            total_deposited_per_asset: smart_table::new(),
         });
 
         let user_a = @0xAAA1;
@@ -1222,12 +1492,17 @@ module no_loss_lottery::no_loss_lottery {
             let id_a = *smart_table::borrow(&state.user_to_id, user_a);
             fenwick_sub(&mut state.fenwick_tree, FENWICK_SIZE, id_a, 2_000_000);
             state.total_tickets_active = state.total_tickets_active - 2_000_000;
+            release_participant_id(state, user_a);
+            assert!(!smart_table::contains(&state.user_to_id, user_a), 8);
 
             // User_a redeposits and rolls over
             register_deposit(state, user_a, asset, 200_000_000, 4_000_000);
             rollover_round(state);
             activate_pending_batch_internal(state, 10);
             assert!(state.total_tickets_active == 7_000_000, 3);
+            // The freed id is reused: no new high-water id is allocated.
+            assert!(smart_table::contains(&state.user_to_id, user_a), 9);
+            assert!(state.next_participant_id == 2, 10);
 
             // User_a can win again (indices 0..1_999_999? No, user_a is id 1 with 4_000_000, user_b is id 2 with 3_000_000)
             let (w0, _, _, _) = pick_winner(state, 0);
@@ -1243,7 +1518,7 @@ module no_loss_lottery::no_loss_lottery {
 
     #[test(admin = @no_loss_lottery, fw = @supra_framework)]
     #[expected_failure(abort_code = 65558, location = Self)]
-    fun test_reject_dust_deposit_below_minimum(
+    fun test_reject_zero_ticket_deposit(
         admin: &signer,
         fw: &signer
     ) acquires GlobalState {
@@ -1277,17 +1552,19 @@ module no_loss_lottery::no_loss_lottery {
             user_to_id: smart_table::new(),
             id_to_user: smart_table::new(),
             fenwick_tree: smart_table::new(),
-            pending_activation_queue: vector::empty(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
             vault_assets: smart_table::new(),
-            total_deposited_per_asset: smart_table::new(),
         });
 
         let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
         register_deposit(state, @0xCAFE, asset, 1, 0);
     }
 
-    /// Regression: updates must use a fixed bound. With the old growing `size`, node 4 held
-    /// only the last user's tickets and the query returned ids that do not exist.
+    // Regression: updates must use a fixed bound. With the old growing `size`, node 4 held
+    // only the last user's tickets and the query returned ids that do not exist.
     #[test]
     fun test_fenwick_growth_matches_fixed_bound() {
         let tree = smart_table::new<u64, u128>();
@@ -1310,10 +1587,10 @@ module no_loss_lottery::no_loss_lottery {
         smart_table::destroy(tree);
     }
 
-    /// Regression: the queue scan must reach matured entries even when newer, not-yet-matured
-    /// entries sit at the end (the old scan stopped after `max_count` from the back).
+    // Cursor queue: matured entries at the head activate, stale entries are dropped,
+    // and the walk stops at the first pending entry instead of scanning the whole queue.
     #[test(admin = @no_loss_lottery, fw = @supra_framework)]
-    fun test_batch_activates_matured_behind_new_entries(admin: &signer, fw: &signer) acquires GlobalState {
+    fun test_cursor_queue_activates_and_stops_at_pending(admin: &signer, fw: &signer) acquires GlobalState {
         account::create_account_for_test(@no_loss_lottery);
         timestamp::set_time_has_started_for_testing(fw);
         timestamp::update_global_time_for_test_secs(1_000_000);
@@ -1346,9 +1623,11 @@ module no_loss_lottery::no_loss_lottery {
             user_to_id: smart_table::new(),
             id_to_user: smart_table::new(),
             fenwick_tree: smart_table::new(),
-            pending_activation_queue: vector::empty(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
             vault_assets: smart_table::new(),
-            total_deposited_per_asset: smart_table::new(),
         });
 
         let user_a = @0xAAA1;
@@ -1364,19 +1643,263 @@ module no_loss_lottery::no_loss_lottery {
         rollover_round(state); // epoch 2: a and b become matured
         assert!(state.total_tickets_active == 5_000_000, 1);
 
-        // Long tail of entries that are not matured yet (duplicates are fine: the point is
-        // that the scan does not stop before the front of the queue).
-        register_deposit(state, user_c, asset, 100_000_000, 1_000_000);
-        let i = 0;
-        while (i < 200) {
-            vector::push_back(&mut state.pending_activation_queue, user_c);
-            i = i + 1;
-        };
-        assert!(vector::length(&state.pending_activation_queue) == 203, 2);
+        // A stale entry (user with no state) followed by a non-matured deposit.
+        let stale_idx = state.queue_tail + 1;
+        state.queue_tail = stale_idx;
+        smart_table::add(&mut state.pending_queue, stale_idx, PendingEntry {
+            user: @0xDEAD,
+            epoch: 1,
+        });
+        register_deposit(state, user_c, asset, 100_000_000, 1_000_000); // epoch 2
+        assert!(state.queue_tail == 4, 2);
 
         let remaining = activate_pending_batch_internal(state, 10);
         assert!(remaining == 0, 3);
         assert!(fenwick_prefix_sum(&state.fenwick_tree, state.next_participant_id) == 5_000_000, 4);
-        assert!(vector::length(&state.pending_activation_queue) == 201, 5);
+        // a, b activated and the stale entry dropped; c stays at the head (not matured).
+        assert!(state.queue_head == 3, 5);
+        assert!(state.queue_tail == 4, 6);
+
+        rollover_round(state); // epoch 3: c becomes matured
+        let remaining2 = activate_pending_batch_internal(state, 10);
+        assert!(remaining2 == 0, 7);
+        assert!(fenwick_prefix_sum(&state.fenwick_tree, state.next_participant_id) == 6_000_000, 8);
+        assert!(state.queue_head == 0, 9);
+        assert!(state.queue_tail == 0, 10);
+        assert!(state.next_participant_id == 3, 11);
+    }
+
+    /// A lost dVRF callback must not freeze withdrawals: after VRF_TIMEOUT_SEC anyone can
+    /// cancel, the prize stays, and the round can be drawn again without waiting a week.
+    #[test(admin = @no_loss_lottery, fw = @supra_framework)]
+    fun test_cancel_stalled_draw_keeps_prize_and_redraw_eligible(
+        admin: &signer,
+        fw: &signer
+    ) acquires GlobalState {
+        account::create_account_for_test(@no_loss_lottery);
+        timestamp::set_time_has_started_for_testing(fw);
+        timestamp::update_global_time_for_test_secs(1_000_000);
+
+        let (lottery_signer, treasury_cap) = account::create_resource_account(admin, SEED);
+        let vault_address = signer::address_of(&lottery_signer);
+
+        move_to(admin, GlobalState {
+            admin: @HOGL,
+            pending_admin: @0x0,
+            vault_address,
+            treasury_cap,
+            vrf_permit: option::none(),
+            current_epoch: 3,
+            total_tickets_active: 5_000_000,
+            total_tickets_pending: 0,
+            awaiting_randomness: true,
+            pending_vrf_nonce: 42,
+            flash_loans_enabled: true,
+            last_harvest_claim_epoch: 0,
+            prize_pool: 50_000_000,
+            min_draw_interval_sec: DEFAULT_DRAW_INTERVAL_SEC,
+            last_draw_ts: 1_000_000,
+            user_tickets: smart_table::new(),
+            user_positions: smart_table::new(),
+            next_participant_id: 0,
+            user_to_id: smart_table::new(),
+            id_to_user: smart_table::new(),
+            fenwick_tree: smart_table::new(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
+            vault_assets: smart_table::new(),
+        });
+
+        timestamp::update_global_time_for_test_secs(1_000_000 + VRF_TIMEOUT_SEC);
+        cancel_stalled_draw();
+
+        let state = borrow_global<GlobalState>(@no_loss_lottery);
+        assert!(!state.awaiting_randomness, 1);
+        assert!(state.pending_vrf_nonce == 0, 2);
+        assert!(state.prize_pool == 50_000_000, 3);
+        assert!(state.total_tickets_active == 5_000_000, 4);
+        // Rewound cadence: the round is drawable immediately.
+        assert!(timestamp::now_seconds() >= state.last_draw_ts + state.min_draw_interval_sec, 5);
+    }
+
+    #[test(admin = @no_loss_lottery, fw = @supra_framework)]
+    #[expected_failure(abort_code = 65561, location = Self)]
+    fun test_cancel_stalled_draw_rejected_before_timeout(
+        admin: &signer,
+        fw: &signer
+    ) acquires GlobalState {
+        account::create_account_for_test(@no_loss_lottery);
+        timestamp::set_time_has_started_for_testing(fw);
+        timestamp::update_global_time_for_test_secs(1_000_000);
+
+        let (lottery_signer, treasury_cap) = account::create_resource_account(admin, SEED);
+        move_to(admin, GlobalState {
+            admin: @HOGL,
+            pending_admin: @0x0,
+            vault_address: signer::address_of(&lottery_signer),
+            treasury_cap,
+            vrf_permit: option::none(),
+            current_epoch: 3,
+            total_tickets_active: 5_000_000,
+            total_tickets_pending: 0,
+            awaiting_randomness: true,
+            pending_vrf_nonce: 42,
+            flash_loans_enabled: true,
+            last_harvest_claim_epoch: 0,
+            prize_pool: 0,
+            min_draw_interval_sec: DEFAULT_DRAW_INTERVAL_SEC,
+            last_draw_ts: 1_000_000,
+            user_tickets: smart_table::new(),
+            user_positions: smart_table::new(),
+            next_participant_id: 0,
+            user_to_id: smart_table::new(),
+            id_to_user: smart_table::new(),
+            fenwick_tree: smart_table::new(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
+            vault_assets: smart_table::new(),
+        });
+
+        timestamp::update_global_time_for_test_secs(1_000_000 + VRF_TIMEOUT_SEC - 1);
+        cancel_stalled_draw();
+    }
+
+    /// Ring keeps the newest MAX_RECENT_WINNERS and the view returns newest first.
+    #[test(admin = @no_loss_lottery, fw = @supra_framework)]
+    fun test_recent_winners_ring_and_order(
+        admin: &signer,
+        fw: &signer
+    ) acquires GlobalState, WinnersHistory {
+        account::create_account_for_test(@no_loss_lottery);
+        timestamp::set_time_has_started_for_testing(fw);
+        timestamp::update_global_time_for_test_secs(1_000_000);
+
+        let (lottery_signer, treasury_cap) = account::create_resource_account(admin, SEED);
+        move_to(admin, GlobalState {
+            admin: @HOGL,
+            pending_admin: @0x0,
+            vault_address: signer::address_of(&lottery_signer),
+            treasury_cap,
+            vrf_permit: option::none(),
+            current_epoch: 1,
+            total_tickets_active: 0,
+            total_tickets_pending: 0,
+            awaiting_randomness: false,
+            pending_vrf_nonce: 0,
+            flash_loans_enabled: true,
+            last_harvest_claim_epoch: 0,
+            prize_pool: 0,
+            min_draw_interval_sec: DEFAULT_DRAW_INTERVAL_SEC,
+            last_draw_ts: 1_000_000,
+            user_tickets: smart_table::new(),
+            user_positions: smart_table::new(),
+            next_participant_id: 0,
+            user_to_id: smart_table::new(),
+            id_to_user: smart_table::new(),
+            fenwick_tree: smart_table::new(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
+            vault_assets: smart_table::new(),
+        });
+
+        {
+            let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
+            let i = 0;
+            while (i < MAX_RECENT_WINNERS + 5) {
+                state.current_epoch = i + 1;
+                record_winner(state, @0xAAA1, 1_000 + i);
+                i = i + 1;
+            };
+        };
+
+        let state = borrow_global<GlobalState>(@no_loss_lottery);
+        let history = borrow_global<WinnersHistory>(state.vault_address);
+        assert!(vector::length(&history.records) == MAX_RECENT_WINNERS, 1);
+        assert!(vector::borrow(&history.records, 0).epoch == 6, 2);
+
+        let (epochs, winners, prizes, _timestamps) = get_recent_winners(2);
+        assert!(vector::length(&epochs) == 2, 3);
+        assert!(*vector::borrow(&epochs, 0) == 55, 4);
+        assert!(*vector::borrow(&epochs, 1) == 54, 5);
+        assert!(*vector::borrow(&winners, 0) == @0xAAA1, 6);
+        assert!(*vector::borrow(&prizes, 0) == 1_054, 7);
+    }
+
+    /// Dust hardening: a deposit alone must not consume a Fenwick id; it is assigned
+    /// when the tickets activate (so deposit/withdraw churn cannot exhaust the id space).
+    #[test(admin = @no_loss_lottery, fw = @supra_framework)]
+    fun test_fenwick_id_assigned_only_on_activation(
+        admin: &signer,
+        fw: &signer
+    ) acquires GlobalState {
+        account::create_account_for_test(@no_loss_lottery);
+        timestamp::set_time_has_started_for_testing(fw);
+        timestamp::update_global_time_for_test_secs(1_000_000);
+
+        let (lottery_signer, treasury_cap) = account::create_resource_account(admin, SEED);
+        let vault_address = signer::address_of(&lottery_signer);
+        let (ctor, _) = supra_framework::fungible_asset::create_test_token(admin);
+        supra_framework::primary_fungible_store::init_test_metadata_with_primary_store_enabled(&ctor);
+        let asset = object::address_to_object<Metadata>(object::address_from_constructor_ref(&ctor));
+
+        move_to(admin, GlobalState {
+            admin: @HOGL,
+            pending_admin: @0x0,
+            vault_address,
+            treasury_cap,
+            vrf_permit: option::none(),
+            current_epoch: 1,
+            total_tickets_active: 0,
+            total_tickets_pending: 0,
+            awaiting_randomness: false,
+            pending_vrf_nonce: 0,
+            flash_loans_enabled: true,
+            last_harvest_claim_epoch: 0,
+            prize_pool: 0,
+            min_draw_interval_sec: DEFAULT_DRAW_INTERVAL_SEC,
+            last_draw_ts: 1_000_000,
+            user_tickets: smart_table::new(),
+            user_positions: smart_table::new(),
+            next_participant_id: 0,
+            user_to_id: smart_table::new(),
+            id_to_user: smart_table::new(),
+            fenwick_tree: smart_table::new(),
+            free_ids: vector::empty(),
+            pending_queue: smart_table::new(),
+            queue_head: 0,
+            queue_tail: 0,
+            vault_assets: smart_table::new(),
+        });
+
+        let user = @0xAAA1;
+        account::create_account_for_test(user);
+        let state = borrow_global_mut<GlobalState>(@no_loss_lottery);
+        register_deposit(state, user, asset, 100_000_000, 2_000_000);
+        assert!(!smart_table::contains(&state.user_to_id, user), 1);
+        assert!(state.next_participant_id == 0, 2);
+
+        // Any non-zero amount is accepted; this top-up yields exactly 1 ticket.
+        register_deposit(state, user, asset, 1, 1);
+        assert!(smart_table::borrow(&state.user_tickets, user).pending_tickets == 2_000_001, 3);
+
+        rollover_round(state);
+        let remaining = activate_pending_batch_internal(state, 10);
+        assert!(remaining == 0, 4);
+        assert!(smart_table::contains(&state.user_to_id, user), 5);
+        assert!(state.next_participant_id == 1, 6);
+
+        // An empty pending bucket must not keep a live queue flag.
+        {
+            let ut = smart_table::borrow_mut(&mut state.user_tickets, user);
+            ut.in_pending_queue = true;
+        };
+        settle_user_and_sync_tree(state, user);
+        assert!(!smart_table::borrow(&state.user_tickets, user).in_pending_queue, 7);
     }
 }

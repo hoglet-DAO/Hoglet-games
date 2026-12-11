@@ -1,17 +1,13 @@
 [package]
-name = "no_loss_lottery"
+name = "no_loss_lotto_poel"
 version = "1.0.0"
 authors = []
 
-# Testnet addresses (for mainnet, swap dfmm_framework and supra_oracle).
 [addresses]
 HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
-no_loss_lottery = "_"
-dfmm_framework = "0xc4a734e5b84deb218ab7ba5a46af45da54d5ff4aa8846e842c3ac2e32ce0eebd"
-supra_oracle = "0x5615001f63d3223f194498787647bb6f8d37b8d1e6773c00dcdd894079e56190"
+no_loss_lottery = "0x1962e6794e35c0ef8def166c3271f3d9d9b9853cda71dfb916b00f4fcc071744"
 
 [dev-addresses]
-no_loss_lottery = "0xCAFE"
 
 [dependencies.SupraFramework]
 git = "https://github.com/Entropy-Foundation/aptos-core.git"
@@ -29,4 +25,6 @@ rev = "main"
 subdir = "testnet"
 
 [dependencies.dvrf_manager]
-local = "../dvrf_manager"
+git = "https://github.com/hoglet-DAO/Hoglet-games.git"
+rev = "main"
+subdir = "testnet/dvrf_manager"

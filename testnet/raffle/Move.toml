@@ -24,10 +24,7 @@ git = "https://github.com/Entropy-Foundation/aptos-core.git"
 rev = "dev"
 subdir = "aptos-move/framework/aptos-token"
 
-[dependencies.SupraVrf]
-git = "https://github.com/hoglet-DAO/supra-ecosystem.git"
-subdir = "supra/dvrf/supra/testnet"
-rev = "main"
-
 [dependencies.dvrf_manager]
-local = "../dvrf_manager"
+git = "https://github.com/hoglet-DAO/Hoglet-games.git"
+rev = "main"
+subdir = "testnet/dvrf_manager"

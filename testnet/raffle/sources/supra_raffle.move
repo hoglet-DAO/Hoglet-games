@@ -5,6 +5,7 @@ module roulette_addr::supra_raffle {
     use std::string::{Self, String};
     use std::vector;
 
+    use aptos_std::smart_table;
     use aptos_std::table::{Self, Table};
     use aptos_token::token::{Self, TokenId};
     use aptos_token_objects::token as token_v2;
@@ -105,6 +106,7 @@ module roulette_addr::supra_raffle {
         participants_count: u64,
         nonce: u64,
         random_number: Option<u256>,
+        completed_at: u64,
     }
 
     struct RaffleCreatedEvent has drop, store {
@@ -293,15 +295,15 @@ module roulette_addr::supra_raffle {
         assert!(count_len <= MAX_PARTICIPANTS, error::invalid_argument(E_TOO_MANY_PARTICIPANTS));
 
         let i = 0;
-        let seen = table::new<address, bool>();
+        let seen = smart_table::new<address, bool>();
         while (i < count_len) {
             let participant = *vector::borrow(&participants, i);
             assert!(participant != @0x0, error::invalid_argument(E_ZERO_ADDRESS));
-            assert!(!table::contains(&seen, participant), error::invalid_argument(E_DUPLICATE_PARTICIPANT));
-            table::add(&mut seen, participant, true);
+            assert!(!smart_table::contains(&seen, participant), error::invalid_argument(E_DUPLICATE_PARTICIPANT));
+            smart_table::add(&mut seen, participant, true);
             i = i + 1;
         };
-        table::destroy(seen);
+        smart_table::destroy(seen);
 
         let config = borrow_global<RaffleConfig>(@roulette_addr);
         if (config.creation_fee > 0) {
@@ -571,8 +573,8 @@ module roulette_addr::supra_raffle {
         }
     }
 
-    /// All nonces created by `creator_addr`, oldest first. Lets any client list a
-    /// host's raffles without scanning their transaction history.
+    // All nonces created by `creator_addr`, oldest first. Lets any client list a
+    // host's raffles without scanning their transaction history.
     #[view]
     public fun get_creator_nonces(creator_addr: address): vector<u64> acquires RaffleState {
         let state = borrow_global<RaffleState>(@roulette_addr);
@@ -598,6 +600,7 @@ module roulette_addr::supra_raffle {
                 participants_count: vector::length(&r.participants),
                 nonce,
                 random_number: option::none(),
+                completed_at: 0,
             }
         };
 
@@ -612,6 +615,7 @@ module roulette_addr::supra_raffle {
                 participants_count: r.participants_count,
                 nonce,
                 random_number: option::some(r.random_number),
+                completed_at: r.completed_at,
             }
         };
 
@@ -624,6 +628,7 @@ module roulette_addr::supra_raffle {
             participants_count: 0,
             nonce: 0,
             random_number: option::none(),
+            completed_at: 0,
         }
     }
 

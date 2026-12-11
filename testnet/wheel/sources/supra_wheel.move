@@ -44,6 +44,7 @@ module roulette_addr::supra_wheel {
     const E_TOO_MANY_PENDING: u64 = 22;
     const E_SPINS_PENDING: u64 = 23;
     const E_PLAYER_FROZEN: u64 = 24;
+    const E_NOT_FA_PRIZE: u64 = 25;
 
     const PRIZE_TYPE_FA: u8 = 1;
     const PRIZE_TYPE_NFT_V1: u8 = 2;
@@ -154,6 +155,9 @@ module roulette_addr::supra_wheel {
         pending_spins: Table<u64, PendingSpin>,
         completed_spins: Table<u64, SpinResult>,
         player_active_nonces: Table<address, vector<u64>>,
+        /// Last nonce requested per player. Survives the dVRF callback, unlike
+        /// `player_active_nonces`, so clients can always find the result.
+        last_nonce: Table<address, u64>,
         claimable_v1_prizes: Table<address, vector<token::TokenId>>,
         claimable_fa_prizes: Table<address, vector<ClaimableFA>>,
         /// asset -> amount already won but not paid yet (player was frozen at callback).
@@ -193,6 +197,7 @@ module roulette_addr::supra_wheel {
             pending_spins: table::new(),
             completed_spins: table::new(),
             player_active_nonces: table::new(),
+            last_nonce: table::new(),
             claimable_v1_prizes: table::new(),
             claimable_fa_prizes: table::new(),
             queued_fa_total: table::new(),
@@ -377,6 +382,11 @@ module roulette_addr::supra_wheel {
             timestamp: timestamp::now_seconds(),
         });
         state.pending_spin_count = state.pending_spin_count + 1;
+        if (table::contains(&state.last_nonce, player_addr)) {
+            *table::borrow_mut(&mut state.last_nonce, player_addr) = nonce;
+        } else {
+            table::add(&mut state.last_nonce, player_addr, nonce);
+        };
 
         if (!table::contains(&state.player_active_nonces, player_addr)) {
             table::add(&mut state.player_active_nonces, player_addr, vector::empty<u64>());
@@ -874,7 +884,8 @@ module roulette_addr::supra_wheel {
         assert!(index < vector::length(&state.prizes), error::invalid_argument(E_INVALID_INDEX));
         {
             let p = vector::borrow(&state.prizes, index);
-            if (p.prize_type == PRIZE_TYPE_FA && option::is_some(&p.object_address)) {
+            assert!(p.prize_type == PRIZE_TYPE_FA, error::invalid_argument(E_NOT_FA_PRIZE));
+            if (option::is_some(&p.object_address)) {
                 let asset_addr = *option::borrow(&p.object_address);
                 let reward = p.reward_amount;
                 let committed = committed_fa_prizes(&state.prizes, asset_addr);
@@ -1159,6 +1170,17 @@ module roulette_addr::supra_wheel {
             } else {
                 option::none()
             }
+        } else {
+            option::none()
+        }
+    }
+
+    /// Last nonce requested by this player (pending or already resolved).
+    #[view]
+    public fun get_last_spin_nonce(player_addr: address): Option<u64> acquires WheelState {
+        let state = borrow_global<WheelState>(@roulette_addr);
+        if (table::contains(&state.last_nonce, player_addr)) {
+            option::some(*table::borrow(&state.last_nonce, player_addr))
         } else {
             option::none()
         }
