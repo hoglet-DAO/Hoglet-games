@@ -29,7 +29,7 @@ git = "https://github.com/hoglet-DAO/POEL_contracts.git"
 rev = "main"
 subdir = "testnet"
 
-[dependencies.dvrf_manager]
+[dependencies.vrf_manager]
 git = "https://github.com/hoglet-DAO/Hoglet-games.git"
 rev = "main"
-subdir = "testnet/dvrf_manager"
+subdir = "testnet/vrf_manager"
