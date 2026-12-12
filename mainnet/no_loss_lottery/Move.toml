@@ -4,7 +4,7 @@ version = "1.0.0"
 authors = []
 
 [addresses]
-FACTORY = "0x6e385fd1ce8d1d36d602f9bed8dad6e90ec9fae6e232181a33a7ea34895cd0cf"
+FACTORY = "0x6e3e09ab7fd0145d7befc0c68d6944ddc1a90fd45b8a6d28c76d8c48bed676b0"
 no_loss_lottery = "0xcc92c44b2cb8b79acc6d5e7e47761b130095f20432340cc529d8ed6d10613fc0"
 
 [dev-addresses]
