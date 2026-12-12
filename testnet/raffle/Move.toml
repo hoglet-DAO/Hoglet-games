@@ -4,8 +4,8 @@ version = "1.0.0"
 authors = []
 
 [addresses]
-HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
-roulette_addr = "0xb14db1f7bdad657a24b8882b05216d4b04b3232da7e3f050730856c654c6f72b"
+FACTORY = "0x6e385fd1ce8d1d36d602f9bed8dad6e90ec9fae6e232181a33a7ea34895cd0cf"
+raffle = "0x6cd510b1f4cf2000024fad523a820aa65504ff3fefe7d9a4b0d812557ccbe7c3"
 
 [dev-addresses]
 

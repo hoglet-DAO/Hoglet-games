@@ -1,4 +1,4 @@
-module roulette_addr::supra_raffle {
+module raffle::supra_raffle {
     use std::error;
     use std::option::{Self, Option};
     use std::signer;
@@ -20,7 +20,7 @@ module roulette_addr::supra_raffle {
     use supra_framework::supra_coin::SupraCoin;
     use supra_framework::timestamp;
 
-    use supra_addr::deposit::SupraVRFPermit;
+    use supra_addr::deposit::{Self, SupraVRFPermit};
     use game_addr::dvrf_manager;
 
     // ==================================================================================
@@ -44,7 +44,8 @@ module roulette_addr::supra_raffle {
     const ASSET_TYPE_NFT_V1: u8 = 2;
     const ASSET_TYPE_NFT_V2: u8 = 3;
     const REFUND_DELAY_SECONDS: u64 = 3600;
-    const MAX_PARTICIPANTS: u64 = 5000;
+    const DEFAULT_MAX_PARTICIPANTS: u64 = 500;
+    const HARD_MAX_PARTICIPANTS: u64 = 500;
 
     // ==================================================================================
     //                                   STRUCTS
@@ -95,6 +96,7 @@ module roulette_addr::supra_raffle {
         pending_admin: address,
         fee_recipient: address,
         creation_fee: u64,
+        max_participants: u64,
     }
 
     struct RaffleStatusView has drop, copy, store {
@@ -143,7 +145,7 @@ module roulette_addr::supra_raffle {
             package_signer,
             b"raffle_treasury_v3"
         );
-        let vrf_permit = dvrf_manager::register_game<RaffleClient>(package_signer);
+        let vrf_permit = dvrf_manager::register_game_with_config<RaffleClient>(package_signer, 1, 0, 2);
 
         move_to(package_signer, RaffleState {
             treasury_cap: resource_cap,
@@ -165,10 +167,11 @@ module roulette_addr::supra_raffle {
         token::opt_in_direct_transfer(&resource_signer, true);
 
         move_to(package_signer, RaffleConfig {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
-            fee_recipient: @HOGL,
+            fee_recipient: @FACTORY,
             creation_fee: 100_000_000, // 1 SUPRA
+            max_participants: DEFAULT_MAX_PARTICIPANTS,
         });
     }
 
@@ -292,7 +295,6 @@ module roulette_addr::supra_raffle {
         let creator_addr = signer::address_of(creator);
         let count_len = vector::length(&participants);
         assert!(count_len > 0, error::invalid_argument(E_NO_PARTICIPANTS));
-        assert!(count_len <= MAX_PARTICIPANTS, error::invalid_argument(E_TOO_MANY_PARTICIPANTS));
 
         let i = 0;
         let seen = smart_table::new<address, bool>();
@@ -306,6 +308,7 @@ module roulette_addr::supra_raffle {
         smart_table::destroy(seen);
 
         let config = borrow_global<RaffleConfig>(@roulette_addr);
+        assert!(count_len <= config.max_participants, error::invalid_argument(E_TOO_MANY_PARTICIPANTS));
         if (config.creation_fee > 0) {
             let fee = coin::withdraw<SupraCoin>(creator, config.creation_fee);
             primary_fungible_store::deposit(config.fee_recipient, coin::coin_to_fungible_asset(fee));
@@ -554,6 +557,19 @@ module roulette_addr::supra_raffle {
         config.fee_recipient = new_recipient;
     }
 
+    public entry fun set_max_participants(
+        admin: &signer,
+        max_participants: u64
+    ) acquires RaffleConfig {
+        let config = borrow_global_mut<RaffleConfig>(@roulette_addr);
+        assert!(signer::address_of(admin) == config.admin, error::permission_denied(E_NOT_ADMIN));
+        assert!(
+            max_participants > 0 && max_participants <= HARD_MAX_PARTICIPANTS,
+            error::invalid_argument(E_INVALID_AMOUNT)
+        );
+        config.max_participants = max_participants;
+    }
+
     // ==================================================================================
     //                           4. VIEWS (Frontend Queries)
     // ==================================================================================
@@ -639,9 +655,9 @@ module roulette_addr::supra_raffle {
     }
 
     #[view]
-    public fun get_raffle_config(): (u64, address, address) acquires RaffleConfig {
+    public fun get_raffle_config(): (u64, address, address, u64) acquires RaffleConfig {
         let config = borrow_global<RaffleConfig>(@roulette_addr);
-        (config.creation_fee, config.fee_recipient, config.admin)
+        (config.creation_fee, config.fee_recipient, config.admin, config.max_participants)
     }
 
     #[view]

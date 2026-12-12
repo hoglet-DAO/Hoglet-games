@@ -183,7 +183,7 @@ module rps_addr::rps_game {
             package_signer,
             b"rps_treasury_v3"
         );
-        let vrf_permit = dvrf_manager::register_game<RpsClient>(package_signer);
+        let vrf_permit = dvrf_manager::register_game_with_config<RpsClient>(package_signer, 1, 0, 1);
 
         move_to(package_signer, TreasuryInfo {
             treasury_signer_cap,
@@ -191,9 +191,9 @@ module rps_addr::rps_game {
         });
 
         move_to(package_signer, GlobalConfig {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
-            fee_address: @HOGL,
+            fee_address: @FACTORY,
             is_paused: false,
             season_start_timestamp: timestamp::now_seconds(),
             refund_timeout_seconds: 3600,
@@ -628,7 +628,7 @@ module rps_addr::rps_game {
         };
     }
 
-    // === Administrative & Funding Functions (@HOGL) ===
+    // === Administrative & Funding Functions (@FACTORY) ===
 
     public entry fun transfer_admin(admin: &signer, new_admin: address) acquires GlobalConfig {
         let config = borrow_global_mut<GlobalConfig>(@rps_addr);

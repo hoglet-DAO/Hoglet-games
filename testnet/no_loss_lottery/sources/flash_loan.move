@@ -86,7 +86,7 @@ module no_loss_lottery::flash_loan {
 
     fun init_module(package_signer: &signer) {
         move_to(package_signer, FlashLoanConfig {
-            fee_recipient: @HOGL,
+            fee_recipient: @FACTORY,
             fee_bps: DEFAULT_FEE_BPS,
             min_fee: DEFAULT_MIN_FEE,
             max_loan_bps: DEFAULT_MAX_LOAN_BPS,

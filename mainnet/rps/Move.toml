@@ -4,8 +4,8 @@ version = "1.0.0"
 authors = []
 
 [addresses]
-HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
-rps_addr = "0xea8266c506cb02ce604b391f966bd5fd46ae00f1f33adb0b2129cc202ba4c40c"
+FACTORY = "0x6e385fd1ce8d1d36d602f9bed8dad6e90ec9fae6e232181a33a7ea34895cd0cf"
+rps_addr = "0x647553b08131b8cd1f1f9ab158666db246cfc5deb98ea6455d9026c8f9ea65f2"
 
 [dev-addresses]
 

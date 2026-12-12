@@ -27,6 +27,7 @@ module no_loss_lottery::no_loss_lottery {
     // Oracle & VRF Integration
     use supra_addr::deposit::SupraVRFPermit;
     use game_addr::dvrf_manager;
+    use no_loss_lottery::lottery_ticket;
 
     // ==================================================================================
     //                                   CONSTANTS
@@ -288,10 +289,10 @@ module no_loss_lottery::no_loss_lottery {
             coin::register<SupraCoin>(&lottery_signer);
         };
 
-        let permit = dvrf_manager::register_game<LotteryClient>(admin);
+        let permit = dvrf_manager::register_game_with_config<LotteryClient>(admin, 1, 0, 3);
 
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address,
             treasury_cap,
@@ -421,6 +422,22 @@ module no_loss_lottery::no_loss_lottery {
             old_interval_sec,
             new_interval_sec: interval_sec,
         });
+    }
+
+    /// One-time setup for the soulbound ticket collection.
+    /// Call once after the package upgrade; safe to call again.
+    public entry fun init_tickets(admin: &signer) acquires GlobalState {
+        let state = borrow_global<GlobalState>(@no_loss_lottery);
+        assert_admin(state, admin);
+        let vault_signer = account::create_signer_with_capability(&state.treasury_cap);
+        lottery_ticket::init_collection(&vault_signer);
+    }
+
+    /// Admin kill switch for automatic ticket minting. Deposits are unaffected.
+    public entry fun set_ticket_mint_enabled(admin: &signer, enabled: bool) acquires GlobalState {
+        let state = borrow_global<GlobalState>(@no_loss_lottery);
+        assert_admin(state, admin);
+        lottery_ticket::set_enabled(state.vault_address, enabled);
     }
 
     /// Permissionless prize sponsorship: moves native SUPRA into the vault's CoinStore and
@@ -909,6 +926,7 @@ module no_loss_lottery::no_loss_lottery {
         let tickets = to_tickets(received, price.value, price.decimals);
 
         register_deposit(state, beneficiary, iasset_metadata, received, tickets);
+        lottery_ticket::ensure_passport(vault_address, beneficiary);
     }
 
     // ==================================================================================
@@ -1442,7 +1460,7 @@ module no_loss_lottery::no_loss_lottery {
         let asset = object::address_to_object<Metadata>(object::address_from_constructor_ref(&ctor));
 
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address,
             treasury_cap,
@@ -1531,7 +1549,7 @@ module no_loss_lottery::no_loss_lottery {
         let asset = object::address_to_object<Metadata>(object::address_from_constructor_ref(&ctor));
 
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address,
             treasury_cap,
@@ -1602,7 +1620,7 @@ module no_loss_lottery::no_loss_lottery {
         let asset = object::address_to_object<Metadata>(object::address_from_constructor_ref(&ctor));
 
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address,
             treasury_cap,
@@ -1684,7 +1702,7 @@ module no_loss_lottery::no_loss_lottery {
         let vault_address = signer::address_of(&lottery_signer);
 
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address,
             treasury_cap,
@@ -1736,7 +1754,7 @@ module no_loss_lottery::no_loss_lottery {
 
         let (lottery_signer, treasury_cap) = account::create_resource_account(admin, SEED);
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address: signer::address_of(&lottery_signer),
             treasury_cap,
@@ -1780,7 +1798,7 @@ module no_loss_lottery::no_loss_lottery {
 
         let (lottery_signer, treasury_cap) = account::create_resource_account(admin, SEED);
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address: signer::address_of(&lottery_signer),
             treasury_cap,
@@ -1849,7 +1867,7 @@ module no_loss_lottery::no_loss_lottery {
         let asset = object::address_to_object<Metadata>(object::address_from_constructor_ref(&ctor));
 
         move_to(admin, GlobalState {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vault_address,
             treasury_cap,

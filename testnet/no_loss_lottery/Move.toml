@@ -4,8 +4,8 @@ version = "1.0.0"
 authors = []
 
 [addresses]
-HOGL = "0x2ff2ca7683cde2e2d4acb53c3e1c52114b4f8a80a86bac2a065a6d487436ac1d"
-no_loss_lottery = "0x1962e6794e35c0ef8def166c3271f3d9d9b9853cda71dfb916b00f4fcc071744"
+FACTORY = "0x6e385fd1ce8d1d36d602f9bed8dad6e90ec9fae6e232181a33a7ea34895cd0cf"
+no_loss_lottery = "0xcc92c44b2cb8b79acc6d5e7e47761b130095f20432340cc529d8ed6d10613fc0"
 
 [dev-addresses]
 
@@ -13,6 +13,11 @@ no_loss_lottery = "0x1962e6794e35c0ef8def166c3271f3d9d9b9853cda71dfb916b00f4fcc0
 git = "https://github.com/Entropy-Foundation/aptos-core.git"
 rev = "dev"
 subdir = "aptos-move/framework/supra-framework"
+
+[dependencies.AptosTokenObjects]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/aptos-token-objects"
 
 [dependencies.SupraVrf]
 git = "https://github.com/hoglet-DAO/supra-ecosystem.git"

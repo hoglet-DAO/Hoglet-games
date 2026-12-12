@@ -7,11 +7,8 @@ module game_addr::dvrf_manager {
 
     use aptos_std::table::{Self, Table};
 
-    use supra_framework::account::{Self, SignerCapability};
-    use supra_framework::coin;
+    use supra_framework::account;
     use supra_framework::event;
-    use supra_framework::primary_fungible_store;
-    use supra_framework::supra_coin::SupraCoin;
 
     use supra_addr::supra_vrf;
     use supra_addr::deposit::{Self, SupraVRFPermit, ClientFundInfo, ClientModuleInfo};
@@ -20,9 +17,7 @@ module game_addr::dvrf_manager {
     const E_NOT_ADMIN: u64 = 1;
     const E_INVALID_CONFIG: u64 = 3;
     const E_ZERO_ADDRESS: u64 = 4;
-    const E_ZERO_AMOUNT: u64 = 5;
     const E_GAME_PAUSED: u64 = 6;
-    const E_INSUFFICIENT_TREASURY: u64 = 7;
     const E_SAME_ADMIN: u64 = 8;
     const E_SELF_ADMIN: u64 = 9;
     const E_GAME_NOT_APPROVED: u64 = 10;
@@ -66,10 +61,6 @@ module game_addr::dvrf_manager {
         approved: Table<GameKey, bool>,
     }
 
-    struct TreasuryInfo has key {
-        treasury_cap: SignerCapability,
-    }
-
     // === Events ===
 
     #[event]
@@ -102,17 +93,17 @@ module game_addr::dvrf_manager {
     // === Initialization ===
 
     /// Invoked on package publish under the Resource Account (@game_addr).
-    /// Operational VRF admin starts as @HOGL.
+    /// Operational VRF admin starts as @FACTORY.
     fun init_module(package_signer: &signer) {
         let package_addr = signer::address_of(package_signer);
 
-        let default_max_fee: u64 = 100_000_000; // 1 SUPRA
+        let default_max_fee: u64 = 5_000_000_000; // 50 SUPRA
         if (!deposit::is_client_whitelisted_v2(package_addr)) {
             deposit::whitelist_client_address(package_signer, default_max_fee);
         };
 
         move_to(package_signer, VRFGlobalConfig {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vrf_rng_count: 1,
             vrf_client_seed: 0,
@@ -132,13 +123,6 @@ module game_addr::dvrf_manager {
             approved: table::new(),
         });
 
-        let (_, resource_cap) = account::create_resource_account(package_signer, b"dvrf_manager_treasury_v1");
-        let resource_signer = account::create_signer_with_capability(&resource_cap);
-        if (!coin::is_account_registered<SupraCoin>(signer::address_of(&resource_signer))) {
-            coin::register<SupraCoin>(&resource_signer);
-        };
-
-        move_to(package_signer, TreasuryInfo { treasury_cap: resource_cap });
     }
 
     // ==================================================================================
@@ -149,7 +133,7 @@ module game_addr::dvrf_manager {
     ///   let permit = dvrf_manager::register_game<MyClient>(deployer);
     /// - Whitelists the client account in Supra dVRF V2 using the global `default_max_txn_fee` (if not already whitelisted).
     /// - Issues and returns the `SupraVRFPermit<T>` for the game module.
-    /// - Note: the game must still be approved by `@HOGL` via `approve_game` before calling `request_randomness`.
+    /// - Note: the game must still be approved by `@FACTORY` via `approve_game` before calling `request_randomness`.
     public fun register_game<T>(
         client: &signer
     ): SupraVRFPermit<T> acquires VRFGlobalConfig {
@@ -161,6 +145,43 @@ module game_addr::dvrf_manager {
         };
 
         deposit::init_vrf_module<T>(client)
+    }
+
+    /// Registers a game and pins its per-game VRF config (rng_count, seed and
+    /// confirmations) in one call. The game calls it from `init_module` with
+    /// the package signer. The fee still comes from the global default.
+    public fun register_game_with_config<T>(
+        client: &signer,
+        rng_count: u8,
+        client_seed: u64,
+        confirmations: u64
+    ): SupraVRFPermit<T> acquires VRFGlobalConfig, GameOverrides {
+        let client_addr = signer::address_of(client);
+        let ti = type_info::type_of<T>();
+        assert!(
+            client_addr == type_info::account_address(&ti),
+            error::invalid_argument(E_INVALID_CALLER)
+        );
+        assert!(
+            rng_count > 0 && confirmations > 0,
+            error::invalid_argument(E_INVALID_CONFIG)
+        );
+
+        let permit = register_game<T>(client);
+        let key = key_from_type<T>();
+        let overrides = &mut borrow_global_mut<GameOverrides>(@game_addr).overrides;
+        let entry = GameVrfOverride {
+            rng_count,
+            client_seed,
+            confirmations,
+            is_paused: false,
+        };
+        if (table::contains(overrides, key)) {
+            *table::borrow_mut(overrides, key) = entry;
+        } else {
+            table::add(overrides, key, entry);
+        };
+        permit
     }
 
     fun key_from_type<T>(): GameKey {
@@ -400,81 +421,12 @@ module game_addr::dvrf_manager {
     }
 
     // ==================================================================================
-    //                        MULTI-CLIENT TREASURY & DVRF FUNDING
-    // ==================================================================================
-
-    /// Deposits SUPRA into the manager's central treasury for future refills.
-    public entry fun deposit_to_treasury(funder: &signer, amount: u64) acquires TreasuryInfo {
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-        let treasury = borrow_global<TreasuryInfo>(@game_addr);
-        let treasury_addr = account::get_signer_capability_address(&treasury.treasury_cap);
-        let coins = coin::withdraw<SupraCoin>(funder, amount);
-        coin::deposit(treasury_addr, coins);
-    }
-
-    /// Withdraws SUPRA from the manager's central treasury to the current admin.
-    public entry fun withdraw_from_treasury(admin: &signer, amount: u64) acquires VRFGlobalConfig, TreasuryInfo {
-        let config = borrow_global<VRFGlobalConfig>(@game_addr);
-        assert!(signer::address_of(admin) == config.admin, error::permission_denied(E_NOT_ADMIN));
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-
-        let treasury = borrow_global<TreasuryInfo>(@game_addr);
-        let resource_signer = account::create_signer_with_capability(&treasury.treasury_cap);
-        let treasury_addr = signer::address_of(&resource_signer);
-        assert!(coin::balance<SupraCoin>(treasury_addr) >= amount, error::invalid_state(E_INSUFFICIENT_TREASURY));
-
-        let coins = coin::withdraw<SupraCoin>(&resource_signer, amount);
-        primary_fungible_store::deposit(config.admin, coin::coin_to_fungible_asset(coins));
-    }
-
-    /// Refills the dVRF balance of ANY game (`client_address`) from the central treasury.
-    public entry fun refill_client_from_treasury(
-        admin: &signer,
-        client_address: address,
-        amount: u64
-    ) acquires VRFGlobalConfig, TreasuryInfo {
-        let config = borrow_global<VRFGlobalConfig>(@game_addr);
-        assert!(signer::address_of(admin) == config.admin, error::permission_denied(E_NOT_ADMIN));
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-
-        let treasury = borrow_global<TreasuryInfo>(@game_addr);
-        let resource_signer = account::create_signer_with_capability(&treasury.treasury_cap);
-        let treasury_addr = signer::address_of(&resource_signer);
-        assert!(coin::balance<SupraCoin>(treasury_addr) >= amount, error::invalid_state(E_INSUFFICIENT_TREASURY));
-
-        deposit::deposit_fund_v2(&resource_signer, client_address, amount);
-    }
-
-    /// Direct deposit from any wallet into any game's dVRF subscription.
-    public entry fun deposit_to_client(
-        funder: &signer,
-        client_address: address,
-        amount: u64
-    ) {
-        assert!(amount > 0, error::invalid_argument(E_ZERO_AMOUNT));
-        deposit::deposit_fund_v2(funder, client_address, amount);
-    }
-
-    // ==================================================================================
     //                                   VIEW FUNCTIONS
     // ==================================================================================
 
     #[view]
     public fun get_admin(): address acquires VRFGlobalConfig {
         borrow_global<VRFGlobalConfig>(@game_addr).admin
-    }
-
-    #[view]
-    public fun get_manager_address(): address acquires TreasuryInfo {
-        let info = borrow_global<TreasuryInfo>(@game_addr);
-        account::get_signer_capability_address(&info.treasury_cap)
-    }
-
-    #[view]
-    public fun get_treasury_balance(): u64 acquires TreasuryInfo {
-        let info = borrow_global<TreasuryInfo>(@game_addr);
-        let addr = account::get_signer_capability_address(&info.treasury_cap);
-        coin::balance<SupraCoin>(addr)
     }
 
     #[view]
@@ -543,7 +495,7 @@ module game_addr::dvrf_manager {
     fun init_for_test(package_signer: &signer) {
         let default_max_fee: u64 = 100_000_000;
         move_to(package_signer, VRFGlobalConfig {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
             vrf_rng_count: 1,
             vrf_client_seed: 0,
@@ -553,18 +505,16 @@ module game_addr::dvrf_manager {
         move_to(package_signer, GameOverrides { overrides: table::new() });
         move_to(package_signer, RegisteredClients { clients: vector::empty() });
         move_to(package_signer, ApprovedGames { approved: table::new() });
-        let (_, resource_cap) = account::create_resource_account(package_signer, b"dvrf_manager_treasury_v1");
-        move_to(package_signer, TreasuryInfo { treasury_cap: resource_cap });
     }
 
-    #[test(pkg = @game_addr, admin = @HOGL, new_admin = @0xBEEF)]
+    #[test(pkg = @game_addr, admin = @FACTORY, new_admin = @0xBEEF)]
     fun test_module_key_isolation_and_admin_two_step(
         pkg: &signer,
         admin: &signer,
         new_admin: &signer
     ) acquires VRFGlobalConfig, GameOverrides, ApprovedGames, RegisteredClients {
         account::create_account_for_test(@game_addr);
-        account::create_account_for_test(@HOGL);
+        account::create_account_for_test(@FACTORY);
         account::create_account_for_test(@0xBEEF);
 
         init_for_test(pkg);
@@ -590,7 +540,7 @@ module game_addr::dvrf_manager {
         assert!(is_game_approved(shared_addr, raffle), 7);
 
         transfer_admin(admin, @0xBEEF);
-        assert!(get_admin() == @HOGL, 8);
+        assert!(get_admin() == @FACTORY, 8);
         accept_admin(new_admin);
         assert!(get_admin() == @0xBEEF, 9);
     }

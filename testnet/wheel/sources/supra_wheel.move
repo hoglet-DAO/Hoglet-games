@@ -177,12 +177,12 @@ module roulette_addr::supra_wheel {
             package_signer,
             b"supra_wheel_treasury_v6"
         );
-        let vrf_permit = dvrf_manager::register_game<WheelClient>(package_signer);
+        let vrf_permit = dvrf_manager::register_game_with_config<WheelClient>(package_signer, 1, 0, 2);
 
         move_to(package_signer, WheelConfig {
-            admin: @HOGL,
+            admin: @FACTORY,
             pending_admin: @0x0,
-            fee_recipient: @HOGL,
+            fee_recipient: @FACTORY,
             spin_fee: 100_000_000, // 1 SUPRA
             is_paused: false,
             refund_timeout_seconds: 3600,
