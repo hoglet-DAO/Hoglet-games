@@ -20,7 +20,7 @@ module raffle::supra_raffle {
     use supra_framework::supra_coin::SupraCoin;
     use supra_framework::timestamp;
 
-    use supra_addr::deposit::{Self, SupraVRFPermit};
+    use supra_addr::deposit::SupraVRFPermit;
     use game_addr::dvrf_manager;
 
     // ==================================================================================
@@ -191,7 +191,7 @@ module raffle::supra_raffle {
         let asset_addr = object::object_address(&metadata);
 
         let coins = coin::withdraw<CoinType>(creator, amount);
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         let treasury_addr = account::get_signer_capability_address(&state.treasury_cap);
         primary_fungible_store::deposit(treasury_addr, coin::coin_to_fungible_asset(coins));
 
@@ -215,7 +215,7 @@ module raffle::supra_raffle {
         amount: u64
     ) acquires RaffleState, RaffleConfig {
         assert!(amount > 0, error::invalid_argument(E_INVALID_AMOUNT));
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         let treasury_addr = account::get_signer_capability_address(&state.treasury_cap);
         let asset_obj = object::address_to_object<Metadata>(asset_address);
         let creator_store = primary_fungible_store::primary_store(signer::address_of(creator), asset_obj);
@@ -245,7 +245,7 @@ module raffle::supra_raffle {
         name: String,
         prop_ver: u64
     ) acquires RaffleState, RaffleConfig {
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         let treasury_addr = account::get_signer_capability_address(&state.treasury_cap);
         let token_id = token::create_token_id_raw(creator_addr, collection, name, prop_ver);
         token::transfer(creator, token_id, treasury_addr, 1);
@@ -268,7 +268,7 @@ module raffle::supra_raffle {
         participants: vector<address>,
         object_address: address
     ) acquires RaffleState, RaffleConfig {
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         let treasury_addr = account::get_signer_capability_address(&state.treasury_cap);
         let obj = object::address_to_object<token_v2::Token>(object_address);
         object::transfer(creator, obj, treasury_addr);
@@ -307,7 +307,7 @@ module raffle::supra_raffle {
         };
         smart_table::destroy(seen);
 
-        let config = borrow_global<RaffleConfig>(@roulette_addr);
+        let config = borrow_global<RaffleConfig>(@raffle);
         assert!(count_len <= config.max_participants, error::invalid_argument(E_TOO_MANY_PARTICIPANTS));
         if (config.creation_fee > 0) {
             let fee = coin::withdraw<SupraCoin>(creator, config.creation_fee);
@@ -421,7 +421,7 @@ module raffle::supra_raffle {
         );
         let random_val = *vector::borrow(&verified, 0);
 
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         if (!table::contains(&state.pending_raffles, nonce)) { return };
 
         let participants_len = {
@@ -474,7 +474,7 @@ module raffle::supra_raffle {
         _caller: &signer,
         nonce: u64
     ) acquires RaffleState {
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         assert!(table::contains(&state.pending_raffles, nonce), error::not_found(E_GAME_NOT_FOUND));
 
         let raffle_ref = table::borrow(&state.pending_raffles, nonce);
@@ -504,7 +504,7 @@ module raffle::supra_raffle {
     /// Claims all won Legacy NFT (V1) prizes using the winner's signer (no opt_in_direct_transfer needed).
     public entry fun claim_v1_prizes(winner: &signer) acquires RaffleState {
         let winner_addr = signer::address_of(winner);
-        let state = borrow_global_mut<RaffleState>(@roulette_addr);
+        let state = borrow_global_mut<RaffleState>(@raffle);
         if (!table::contains(&state.claimable_v1_prizes, winner_addr)) {
             return
         };
@@ -527,17 +527,17 @@ module raffle::supra_raffle {
     // ==================================================================================
 
     public entry fun transfer_admin(admin: &signer, new_admin: address) acquires RaffleConfig {
-        let config = borrow_global_mut<RaffleConfig>(@roulette_addr);
+        let config = borrow_global_mut<RaffleConfig>(@raffle);
         let old_admin = config.admin;
         assert!(signer::address_of(admin) == old_admin, error::permission_denied(E_NOT_ADMIN));
         assert!(new_admin != @0x0, error::invalid_argument(E_ZERO_ADDRESS));
-        assert!(new_admin != @roulette_addr, error::invalid_argument(E_SELF_ADMIN));
+        assert!(new_admin != @raffle, error::invalid_argument(E_SELF_ADMIN));
         assert!(new_admin != old_admin, error::invalid_argument(E_SAME_ADMIN));
         config.pending_admin = new_admin;
     }
 
     public entry fun accept_admin(new_admin: &signer) acquires RaffleConfig {
-        let config = borrow_global_mut<RaffleConfig>(@roulette_addr);
+        let config = borrow_global_mut<RaffleConfig>(@raffle);
         let caller = signer::address_of(new_admin);
         assert!(config.pending_admin != @0x0 && caller == config.pending_admin, error::permission_denied(E_NOT_PENDING_ADMIN));
         config.admin = caller;
@@ -549,7 +549,7 @@ module raffle::supra_raffle {
         new_fee: u64,
         new_recipient: address
     ) acquires RaffleConfig {
-        let config = borrow_global_mut<RaffleConfig>(@roulette_addr);
+        let config = borrow_global_mut<RaffleConfig>(@raffle);
         assert!(signer::address_of(admin) == config.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(new_recipient != @0x0, error::invalid_argument(E_ZERO_ADDRESS));
 
@@ -561,7 +561,7 @@ module raffle::supra_raffle {
         admin: &signer,
         max_participants: u64
     ) acquires RaffleConfig {
-        let config = borrow_global_mut<RaffleConfig>(@roulette_addr);
+        let config = borrow_global_mut<RaffleConfig>(@raffle);
         assert!(signer::address_of(admin) == config.admin, error::permission_denied(E_NOT_ADMIN));
         assert!(
             max_participants > 0 && max_participants <= HARD_MAX_PARTICIPANTS,
@@ -576,7 +576,7 @@ module raffle::supra_raffle {
 
     #[view]
     public fun get_last_pending_nonce(creator_addr: address): Option<u64> acquires RaffleState {
-        let state = borrow_global<RaffleState>(@roulette_addr);
+        let state = borrow_global<RaffleState>(@raffle);
         if (table::contains(&state.creator_nonces, creator_addr)) {
             let nonces = table::borrow(&state.creator_nonces, creator_addr);
             if (!vector::is_empty(nonces)) {
@@ -593,7 +593,7 @@ module raffle::supra_raffle {
     // host's raffles without scanning their transaction history.
     #[view]
     public fun get_creator_nonces(creator_addr: address): vector<u64> acquires RaffleState {
-        let state = borrow_global<RaffleState>(@roulette_addr);
+        let state = borrow_global<RaffleState>(@raffle);
         if (table::contains(&state.creator_nonces, creator_addr)) {
             *table::borrow(&state.creator_nonces, creator_addr)
         } else {
@@ -603,7 +603,7 @@ module raffle::supra_raffle {
 
     #[view]
     public fun get_raffle_status(nonce: u64): RaffleStatusView acquires RaffleState {
-        let state = borrow_global<RaffleState>(@roulette_addr);
+        let state = borrow_global<RaffleState>(@raffle);
 
         if (table::contains(&state.pending_raffles, nonce)) {
             let r = table::borrow(&state.pending_raffles, nonce);
@@ -650,24 +650,24 @@ module raffle::supra_raffle {
 
     #[view]
     public fun get_treasury_address(): address acquires RaffleState {
-        let state = borrow_global<RaffleState>(@roulette_addr);
+        let state = borrow_global<RaffleState>(@raffle);
         account::get_signer_capability_address(&state.treasury_cap)
     }
 
     #[view]
     public fun get_raffle_config(): (u64, address, address, u64) acquires RaffleConfig {
-        let config = borrow_global<RaffleConfig>(@roulette_addr);
+        let config = borrow_global<RaffleConfig>(@raffle);
         (config.creation_fee, config.fee_recipient, config.admin, config.max_participants)
     }
 
     #[view]
     public fun get_creation_fee(): u64 acquires RaffleConfig {
-        borrow_global<RaffleConfig>(@roulette_addr).creation_fee
+        borrow_global<RaffleConfig>(@raffle).creation_fee
     }
 
     #[view]
     public fun get_claimable_v1_prizes(winner_addr: address): vector<TokenId> acquires RaffleState {
-        let state = borrow_global<RaffleState>(@roulette_addr);
+        let state = borrow_global<RaffleState>(@raffle);
         if (table::contains(&state.claimable_v1_prizes, winner_addr)) {
             *table::borrow(&state.claimable_v1_prizes, winner_addr)
         } else {
