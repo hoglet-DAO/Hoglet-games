@@ -1,0 +1,20 @@
+[package]
+name = "vrf_manager"
+version = "1.0.0"
+authors = []
+
+[addresses]
+FACTORY = "0x6e3e09ab7fd0145d7befc0c68d6944ddc1a90fd45b8a6d28c76d8c48bed676b0"
+game_addr = "0x9b7f4fa1b080d2e7d58a25e42e462535f13d7d72884153726e47148dac9da246"
+
+[dev-addresses]
+
+[dependencies.SupraFramework]
+git = "https://github.com/Entropy-Foundation/aptos-core.git"
+rev = "dev"
+subdir = "aptos-move/framework/supra-framework"
+
+[dependencies.SupraVrf]
+git = "https://github.com/hoglet-DAO/supra-ecosystem.git"
+subdir = "supra/dvrf/supra/testnet"
+rev = "main"
